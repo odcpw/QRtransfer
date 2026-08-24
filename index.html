@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QRtransfer</title>
+<link rel="icon" href="receive/icon-192.png">
+<style>
+:root { --bg:#101216; --panel:#1a1e26; --edge:#2a3040; --text:#e8eaf0; --dim:#8b93a7; --accent:#4da3ff; }
+* { box-sizing: border-box; }
+body { margin:0; background:var(--bg); color:var(--text);
+  font:16px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; }
+main { max-width:680px; margin:0 auto; padding:40px 20px 60px; }
+h1 { font-size:26px; margin:0 0 4px; }
+.sub { color:var(--dim); margin-bottom:28px; }
+.cards { display:grid; gap:16px; grid-template-columns:1fr 1fr; }
+@media (max-width:560px){ .cards { grid-template-columns:1fr; } }
+a.card { display:block; background:var(--panel); border:1px solid var(--edge); border-radius:14px;
+  padding:20px; color:var(--text); text-decoration:none; transition:border-color .15s; }
+a.card:hover { border-color:var(--accent); }
+a.card h2 { margin:0 0 6px; font-size:18px; }
+a.card p { margin:0; color:var(--dim); font-size:14px; }
+.qrbox { margin-top:30px; background:var(--panel); border:1px solid var(--edge); border-radius:14px;
+  padding:20px; display:flex; gap:20px; align-items:center; flex-wrap:wrap; }
+.qrbox canvas { background:#fff; border-radius:8px; padding:8px; image-rendering:pixelated; }
+.qrbox p { margin:0; color:var(--dim); font-size:14px; flex:1; min-width:200px; }
+.how { margin-top:34px; color:var(--dim); font-size:14.5px; }
+.how b { color:var(--text); }
+.how a { color:var(--accent); }
+</style>
+</head>
+<body>
+<main>
+  <h1>QRtransfer</h1>
+  <p class="sub">Move files between screens and cameras. No network, no cables, no accounts —
+  the animated QR stream <em>is</em> the wire.</p>
+
+  <div class="cards">
+    <a class="card" href="send.html">
+      <h2>📤 Send</h2>
+      <p>Drop a file, it plays as a QR stream. Single self-contained HTML file —
+      save it anywhere, works offline, from disk, on any device.</p>
+    </a>
+    <a class="card" href="receive/">
+      <h2>📥 Receive</h2>
+      <p>Point your phone camera at a sender. Installable app; works offline
+      after first visit. Fountain codes mean missed frames don't matter.</p>
+    </a>
+  </div>
+
+  <div class="qrbox">
+    <canvas id="qr"></canvas>
+    <p><b>On your phone?</b> Scan this with your camera app to open the receiver,
+    then add it to your home screen.</p>
+  </div>
+
+  <p class="how">
+    <b>How it works:</b> the file is cut into blocks and streamed as
+    <a href="https://en.wikipedia.org/wiki/Luby_transform_code">Luby Transform</a> fountain-coded
+    QR frames. The receiver reconstructs the file from <em>any</em> sufficient subset of frames —
+    catch them in any order, miss as many as you like. Integrity is verified with SHA-256.
+    · <a href="https://github.com/odcpw/QRtransfer">Source (MIT)</a>
+  </p>
+</main>
+<script src="vendor/qrcode.js"></script>
+<script>
+(function () {
+  var url = location.origin + location.pathname.replace(/[^/]*$/, '') + 'receive/';
+  var qr = qrcode(0, 'M');
+  qr.addData(url);
+  qr.make();
+  var m = qr.getModuleCount(), cell = 4, quiet = 3;
+  var c = document.getElementById('qr');
+  var px = (m + quiet * 2) * cell;
+  c.width = px; c.height = px; c.style.width = px + 'px'; c.style.height = px + 'px';
+  var ctx = c.getContext('2d');
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, px, px);
+  ctx.fillStyle = '#000';
+  for (var r = 0; r < m; r++) for (var col = 0; col < m; col++)
+    if (qr.isDark(r, col)) ctx.fillRect((col + quiet) * cell, (r + quiet) * cell, cell, cell);
+})();
+</script>
+</body>
+</html>

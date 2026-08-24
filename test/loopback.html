@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>QRtransfer loopback test</title>
+<style>
+body { background:#101216; color:#e8eaf0; font:14px/1.6 ui-monospace,monospace; padding:20px; }
+.ok { color:#3ecf8e; } .fail { color:#ff6b6b; font-weight:bold; }
+canvas { background:#fff; padding:8px; margin-top:10px; }
+</style>
+</head>
+<body>
+<h2>Loopback: file → LT frames → QR pixels → jsQR → decoder → file</h2>
+<pre id="log"></pre>
+<canvas id="work" width="10" height="10"></canvas>
+<script src="../vendor/qrcode.js"></script>
+<script src="../vendor/jsQR.js"></script>
+<script src="../lib/codec.js"></script>
+<script>
+'use strict';
+var logEl = document.getElementById('log');
+var failures = 0;
+function log(msg, cls) {
+  logEl.innerHTML += (cls ? '<span class="' + cls + '">' + msg + '</span>' : msg) + '\n';
+  console.log('[loopback] ' + msg);
+}
+function check(name, cond, detail) {
+  if (cond) log('  ok  ' + name, 'ok');
+  else { failures++; log('FAIL  ' + name + (detail ? ' — ' + detail : ''), 'fail'); }
+}
+
+function randBytes(n, seed) {
+  var rng = QRB.mulberry32(seed);
+  var out = new Uint8Array(n);
+  for (var i = 0; i < n; i++) out[i] = rng() & 0xff;
+  return out;
+}
+
+function bytesEqual(a, b) {
+  if (a.length !== b.length) return false;
+  for (var i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+var canvas = document.getElementById('work');
+var ctx = canvas.getContext('2d', { willReadFrequently: true });
+
+function frameThroughQR(frameBytes, ecc) {
+  var text = QRB.base45Encode(frameBytes);
+  var t0 = performance.now();
+  var qr = qrcode(0, ecc || 'L');
+  qr.pinMask = 4; // mirror the sender's pinned mask
+  qr.addData(text, 'Alphanumeric');
+  qr.make();
+  var tEnc = performance.now() - t0;
+  var m = qr.getModuleCount(), cell = 3, quiet = 4;
+  var px = (m + quiet * 2) * cell;
+  if (canvas.width !== px) { canvas.width = px; canvas.height = px; }
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, px, px);
+  ctx.fillStyle = '#000';
+  for (var r = 0; r < m; r++) for (var c = 0; c < m; c++)
+    if (qr.isDark(r, c)) ctx.fillRect((c + quiet) * cell, (r + quiet) * cell, cell, cell);
+  var t1 = performance.now();
+  var img = ctx.getImageData(0, 0, px, px);
+  var code = jsQR(img.data, px, px, { inversionAttempts: 'dontInvert' });
+  var tDec = performance.now() - t1;
+  if (!code) return { error: 'jsQR found nothing', version: (m - 17) / 4 };
+  return {
+    text: code.data, version: (m - 17) / 4, encMs: tEnc, decMs: tDec,
+    match: code.data === text
+  };
+}
+
+async function main() {
+  // --- 1. single frame integrity at several densities ---
+  for (const blockLen of [300, 800, 1400, 1700]) {
+    var payload = randBytes(blockLen, blockLen);
+    var frame = QRB.packFrame({ session: 7, k: 9, containerLen: 999, seq: 12, flags: 0, payload: payload });
+    var r = frameThroughQR(frame);
+    if (r.error) { check('QR round-trip blockLen=' + blockLen + ' (v' + r.version + ')', false, r.error); continue; }
+    check('QR round-trip blockLen=' + blockLen + ' (v' + r.version + ', enc ' +
+      r.encMs.toFixed(1) + 'ms, dec ' + r.decMs.toFixed(1) + 'ms)', r.match);
+    if (r.match) {
+      var back = QRB.unpackFrame(QRB.base45Decode(r.text));
+      check('  frame parses after QR', !!back && bytesEqual(back.payload, payload));
+    }
+  }
+
+  // --- 2. full file transfer through QR pixels with 30% loss ---
+  var fileBytes = randBytes(30000, 99);
+  var hashIn = new Uint8Array(await crypto.subtle.digest('SHA-256', fileBytes));
+  var meta = { n: 'loopback.bin', t: 'application/octet-stream', s: fileBytes.length };
+  var container = QRB.packContainer(meta, fileBytes);
+  var enc = new QRB.FountainEncoder(container, 600, 0x1234);
+  var dec = new QRB.FountainDecoder();
+  var rng = QRB.mulberry32(777);
+  var sent = 0, decoded = 0, misdecodes = 0, t0 = performance.now();
+  var status = null;
+  for (var seq = 0; seq < enc.k * 10 && status !== 'done'; seq++) {
+    sent++;
+    if (rng() / 4294967296 < 0.30) continue; // simulated missed frame
+    var res = frameThroughQR(enc.frame(seq));
+    if (res.error || !res.match) { misdecodes++; continue; }
+    var parsed = QRB.unpackFrame(QRB.base45Decode(res.text));
+    if (!parsed) { misdecodes++; continue; }
+    decoded++;
+    status = dec.addFrame(parsed);
+  }
+  var secs = (performance.now() - t0) / 1000;
+  check('file transfer completes (k=' + enc.k + ', shown=' + sent + ', decoded=' + decoded +
+    ', qr-failures=' + misdecodes + ', ' + secs.toFixed(1) + 's)', status === 'done');
+  if (status === 'done') {
+    var out = QRB.parseContainer(dec.getContainer());
+    check('metadata survives', out.meta.n === 'loopback.bin' && out.meta.s === 30000);
+    check('bytes identical', bytesEqual(out.data, fileBytes));
+    var hashOut = new Uint8Array(await crypto.subtle.digest('SHA-256', out.data));
+    check('sha256 matches', bytesEqual(hashIn, hashOut));
+  }
+
+  // --- 3. gzip container path (what the sender does for compressible files) ---
+  var text = new TextEncoder().encode('QRtransfer '.repeat(3000));
+  var gz = new Uint8Array(await new Response(
+    new Blob([text]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer());
+  var meta2 = { n: 'text.txt', t: 'text/plain', s: text.length, z: 1 };
+  var enc2 = new QRB.FountainEncoder(QRB.packContainer(meta2, gz), 800, 0x777);
+  var dec2 = new QRB.FountainDecoder();
+  var st2 = null;
+  for (var s2 = 0; s2 < enc2.k * 5 && st2 !== 'done'; s2++) {
+    var r2 = frameThroughQR(enc2.frame(s2));
+    if (r2.match) st2 = dec2.addFrame(QRB.unpackFrame(QRB.base45Decode(r2.text)));
+  }
+  check('gzip container transfers (k=' + enc2.k + ')', st2 === 'done');
+  if (st2 === 'done') {
+    var out2 = QRB.parseContainer(dec2.getContainer());
+    var plain = new Uint8Array(await new Response(
+      new Blob([out2.data]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
+    check('gunzip restores original', bytesEqual(plain, text));
+  }
+
+  log('');
+  log(failures === 0 ? 'ALL LOOPBACK TESTS PASSED' : failures + ' FAILURES', failures === 0 ? 'ok' : 'fail');
+  document.title = (failures === 0 ? 'PASS' : 'FAIL') + ' — loopback';
+}
+
+main().catch(function (e) {
+  log('UNCAUGHT: ' + (e && e.stack || e), 'fail');
+  document.title = 'FAIL — loopback';
+});
+</script>
+</body>
+</html>
